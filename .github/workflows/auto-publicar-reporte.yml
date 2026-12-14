@@ -1,0 +1,59 @@
+# Fusiona en main el PR semanal de la tarea programada solo si:
+#   - la rama es claude/reporte-oro-AAAA-MM-DD (sin sufijo -borrador),
+#   - el PR no es borrador y viene de este mismo repositorio,
+#   - la vista previa de Netlify del último commit terminó en "success".
+name: Publicar reporte semanal
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+  statuses: read
+
+concurrency:
+  group: publicar-reporte-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  merge:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'claude/reporte-oro-') &&
+      !endsWith(github.event.pull_request.head.ref, '-borrador')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Esperar la vista previa de Netlify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          ctx="netlify/reportesemanaloro/deploy-preview"
+          for i in $(seq 1 50); do
+            state=$(gh api "repos/$REPO/commits/$SHA/status" \
+              --jq ".statuses[] | select(.context==\"$ctx\") | .state" | head -n1)
+            echo "Intento $i: ${state:-sin estado}"
+            if [ "$state" = "success" ]; then exit 0; fi
+            if [ "$state" = "failure" ] || [ "$state" = "error" ]; then
+              echo "La vista previa de Netlify falló. No se publica."; exit 1
+            fi
+            sleep 30
+          done
+          echo "La vista previa no terminó a tiempo. No se publica."; exit 1
+
+      - name: Fusionar en main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          draft=$(gh api "repos/$REPO/pulls/$PR" --jq .draft)
+          if [ "$draft" = "true" ]; then echo "El PR volvió a borrador. No se publica."; exit 0; fi
+          gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=merge -f sha="$SHA"
